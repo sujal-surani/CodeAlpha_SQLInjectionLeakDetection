@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AWS KMS SQLi Leak Detection System</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+</head>
+<body class="bg-dark text-light">
+  <div class="container py-4" style="max-width: 960px;">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <div>
+        <h3 class="fw-bold mb-0">SQLi Data Leak Detection & Defense</h3>
+        <small class="text-secondary">Double-Layer Protocol: SQLi Detection + Capability Code + AWS KMS (AES-256-GCM)</small>
+      </div>
+      <span id="statusBadge" class="badge bg-success p-2">Connecting to AWS...</span>
+    </div>
+
+    <div class="row g-4">
+      <!-- 1. Store Encrypted Data -->
+      <div class="col-md-6">
+        <div class="card bg-secondary bg-opacity-25 border-secondary text-light h-100">
+          <div class="card-body">
+            <h5 class="card-title text-info">1. Store Sensitive Data (AWS KMS)</h5>
+            <form id="registerForm">
+              <div class="mb-2">
+                <label class="form-label small">Username</label>
+                <input type="text" id="regUser" class="form-control form-control-sm" placeholder="e.g. alice" required />
+              </div>
+              <div class="mb-2">
+                <label class="form-label small">Email</label>
+                <input type="email" id="regEmail" class="form-control form-control-sm" placeholder="alice@example.com" required />
+              </div>
+              <div class="mb-3">
+                <label class="form-label small">Sensitive Secret (API Key / SSN / Note)</label>
+                <input type="text" id="regSecret" class="form-control form-control-sm" placeholder="Confidential-Salary-95000" required />
+              </div>
+              <button type="submit" class="btn btn-info btn-sm w-100 fw-bold">Encrypt with AWS KMS & Issue Capability Code</button>
+            </form>
+            <div id="regOutput" class="mt-3 small"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Secure Query / SQLi Attack Tester -->
+      <div class="col-md-6">
+        <div class="card bg-secondary bg-opacity-25 border-secondary text-light h-100">
+          <div class="card-body">
+            <h5 class="card-title text-warning">2. Secure Query & SQLi Attack Test</h5>
+            <div class="mb-2">
+              <label class="form-label small">Username (or SQLi Payload)</label>
+              <div class="input-group input-group-sm">
+                <input type="text" id="queryUser" class="form-control" placeholder="alice OR ' OR '1'='1" />
+                <button type="button" class="btn btn-outline-danger" onclick="fillSQLi()">Inject SQLi</button>
+              </div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label small">Capability Code (Layer 2 Token)</label>
+              <input type="text" id="capCode" class="form-control form-control-sm" placeholder="Paste capability code here" />
+            </div>
+            <div class="d-flex gap-2">
+              <button id="queryBtn" class="btn btn-warning btn-sm flex-grow-1 fw-bold">Run Protected Query</button>
+              <button id="breachBtn" class="btn btn-outline-danger btn-sm">Simulate Raw DB Dump</button>
+            </div>
+            <div id="queryOutput" class="mt-3 small"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. Live Security Audit Logs -->
+    <div class="card bg-secondary bg-opacity-25 border-secondary text-light mt-4">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h5 class="card-title mb-0 text-light">3. Real-Time Leak & Intrusion Detection Logs</h5>
+          <button class="btn btn-outline-light btn-sm" onclick="loadLogs()">Refresh</button>
+        </div>
+        <div class="table-responsive">
+          <table class="table table-dark table-sm table-striped mb-0 small">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Event</th>
+                <th>Input / Payload</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="logsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    fetch('/api/status')
+      .then(r => r.json())
+      .then(d => {
+        document.getElementById('statusBadge').textContent = `${d.host} | ${d.encryption}`;
+      });
+
+    function fillSQLi() {
+      document.getElementById('queryUser').value = "' OR '1'='1' --";
+    }
+
+    async function loadLogs() {
+      const res = await fetch('/api/logs');
+      const logs = await res.json();
+      document.getElementById('logsBody').innerHTML = logs.map(l => `
+        <tr>
+          <td>${l.created_at}</td>
+          <td><span class="badge ${l.event_type.includes('SQLI') ? 'bg-danger' : 'bg-primary'}">${l.event_type}</span></td>
+          <td class="text-warning font-monospace">${l.payload}</td>
+          <td>${l.status}</td>
+        </tr>
+      `).join('');
+    }
+
+    document.getElementById('registerForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: document.getElementById('regUser').value,
+          email: document.getElementById('regEmail').value,
+          secretData: document.getElementById('regSecret').value
+        })
+      });
+      const data = await res.json();
+      const out = document.getElementById('regOutput');
+      if (res.ok) {
+        document.getElementById('queryUser').value = data.username;
+        document.getElementById('capCode').value = data.capabilityCode;
+        out.innerHTML = `<div class="alert alert-success p-2 mb-0">
+          <strong>Encrypted & Saved!</strong><br/>
+          Ciphertext: <code>${data.storedCiphertextPreview}</code><br/>
+          Capability Code auto-filled on the right!
+        </div>`;
+      } else {
+        out.innerHTML = `<div class="alert alert-danger p-2 mb-0">${data.error}</div>`;
+      }
+      loadLogs();
+    });
+
+    document.getElementById('queryBtn').addEventListener('click', async () => {
+      const res = await fetch('/api/secure-query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: document.getElementById('queryUser').value,
+          capabilityCode: document.getElementById('capCode').value
+        })
+      });
+      const data = await res.json();
+      const out = document.getElementById('queryOutput');
+      if (res.ok) {
+        out.innerHTML = `<div class="alert alert-success p-2 mb-0">
+          <strong>KMS Decryption Authorized!</strong><br/>
+          Email: ${data.decryptedData.email}<br/>
+          Secret: <strong>${data.decryptedData.secretData}</strong>
+        </div>`;
+      } else {
+        out.innerHTML = `<div class="alert alert-danger p-2 mb-0">
+          <strong>${data.layer || 'Blocked'}:</strong> ${data.error}
+        </div>`;
+      }
+      loadLogs();
+    });
+
+    document.getElementById('breachBtn').addEventListener('click', async () => {
+      const res = await fetch('/api/simulate-breach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payload: document.getElementById('queryUser').value })
+      });
+      const data = await res.json();
+      document.getElementById('queryOutput').innerHTML = `
+        <div class="alert alert-warning p-2 mb-0">
+          <strong>${data.warning}</strong>
+          <pre class="mt-2 mb-0 text-dark" style="max-height:140px;overflow:auto;">${JSON.stringify(data.leakedRows, null, 2)}</pre>
+        </div>`;
+      loadLogs();
+    });
+
+    loadLogs();
+  </script>
+</body>
+</html>
