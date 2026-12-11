@@ -2,7 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const crypto = require('crypto');
 const os = require('os');
-const sqlite3 = require('sqlite3').verbose();
+const { DatabaseSync } = require('node:sqlite');
 const { KMSClient, GenerateDataKeyCommand, DecryptCommand } = require('@aws-sdk/client-kms');
 
 const app = express();
@@ -16,33 +16,29 @@ const CAPABILITY_SECRET = process.env.CAPABILITY_SECRET || crypto.randomBytes(32
 
 const kmsClient = new KMSClient({ region: AWS_REGION });
 
-// Initialize SQLite Database
-const db = new sqlite3.Database('./secure_vault.db');
-db.serialize(() => {
-  db.run(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
-      email_cipher TEXT NOT NULL,
-      secret_cipher TEXT NOT NULL,
-      iv TEXT NOT NULL,
-      auth_tag TEXT NOT NULL,
-      encrypted_data_key TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
+// Initialize Built-in SQLite Database
+const db = new DatabaseSync('./secure_vault.db');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    email_cipher TEXT NOT NULL,
+    secret_cipher TEXT NOT NULL,
+    iv TEXT NOT NULL,
+    auth_tag TEXT NOT NULL,
+    encrypted_data_key TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
 
-  db.run(`
-    CREATE TABLE IF NOT EXISTS security_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      event_type TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      source_ip TEXT,
-      status TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-});
+  CREATE TABLE IF NOT EXISTS security_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    source_ip TEXT,
+    status TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
 
 // --- LAYER 1: SQL Injection Detection Engine ---
 const SQLI_PATTERNS = [
@@ -59,54 +55,38 @@ function detectSQLi(input) {
 }
 
 function logSecurityEvent(eventType, payload, ip, status) {
-  db.run(
-    `INSERT INTO security_logs (event_type, payload, source_ip, status) VALUES (?, ?, ?, ?)`,
-    [eventType, String(payload).slice(0, 200), ip || 'unknown', status]
-  );
+  db.prepare(
+    `INSERT INTO security_logs (event_type, payload, source_ip, status) VALUES (?, ?, ?, ?)`
+  ).run(eventType, String(payload).slice(0, 200), ip || 'unknown', status);
 }
 
 // --- LAYER 2A: AWS KMS Envelope Encryption (AES-256-GCM) ---
 async function encryptWithKMS(email, secretData) {
-  if (!KMS_KEY_ID) {
-    throw new Error('KMS_KEY_ID is not configured.');
-  }
+  if (!KMS_KEY_ID) throw new Error('KMS_KEY_ID is not configured.');
 
-  // 1. Ask AWS KMS for a fresh 256-bit Data Key
   const { Plaintext, CiphertextBlob } = await kmsClient.send(
-    new GenerateDataKeyCommand({
-      KeyId: KMS_KEY_ID,
-      KeySpec: 'AES_256'
-    })
+    new GenerateDataKeyCommand({ KeyId: KMS_KEY_ID, KeySpec: 'AES_256' })
   );
 
-  // 2. Encrypt sensitive fields locally using AES-256-GCM
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(Plaintext), iv);
-
-  const payload = JSON.stringify({ email, secretData });
-  let encrypted = cipher.update(payload, 'utf8', 'base64');
+  let encrypted = cipher.update(JSON.stringify({ email, secretData }), 'utf8', 'base64');
   encrypted += cipher.final('base64');
-  const authTag = cipher.getAuthTag().toString('base64');
 
-  // Split ciphertext label for DB display
   return {
     emailCipher: crypto.createHash('sha256').update(email).digest('hex').slice(0, 16) + '...',
     secretCipher: encrypted,
     iv: iv.toString('base64'),
-    authTag,
+    authTag: cipher.getAuthTag().toString('base64'),
     encryptedDataKey: Buffer.from(CiphertextBlob).toString('base64')
   };
 }
 
 async function decryptWithKMS(record) {
-  // 1. Ask AWS KMS to decrypt the stored Encrypted Data Key
   const { Plaintext } = await kmsClient.send(
-    new DecryptCommand({
-      CiphertextBlob: Buffer.from(record.encrypted_data_key, 'base64')
-    })
+    new DecryptCommand({ CiphertextBlob: Buffer.from(record.encrypted_data_key, 'base64') })
   );
 
-  // 2. Decrypt the AES-256-GCM ciphertext
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
     Buffer.from(Plaintext),
@@ -121,7 +101,7 @@ async function decryptWithKMS(record) {
 
 // --- LAYER 2B: Capability Code Mechanism ---
 function issueCapabilityCode(username, action = 'READ_SECRET') {
-  const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
+  const expiresAt = Date.now() + 5 * 60 * 1000;
   const data = `${username}:${action}:${expiresAt}`;
   const sig = crypto.createHmac('sha256', CAPABILITY_SECRET).update(data).digest('hex');
   return Buffer.from(`${data}:${sig}`).toString('base64url');
@@ -157,7 +137,6 @@ app.get('/api/status', (req, res) => {
   });
 });
 
-// 1. Register & Encrypt User Data
 app.post('/api/users', async (req, res) => {
   const { username, email, secretData } = req.body;
   if (!username || !email || !secretData) {
@@ -173,36 +152,29 @@ app.post('/api/users', async (req, res) => {
 
   try {
     const enc = await encryptWithKMS(email, secretData);
-    db.run(
+    db.prepare(
       `INSERT INTO users (username, email_cipher, secret_cipher, iv, auth_tag, encrypted_data_key)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [username, enc.emailCipher, enc.secretCipher, enc.iv, enc.authTag, enc.encryptedDataKey],
-      function (err) {
-        if (err) {
-          return res.status(400).json({ error: 'Username already exists or DB error.' });
-        }
-        const capabilityCode = issueCapabilityCode(username);
-        logSecurityEvent('USER_ENCRYPTED_KMS', username, req.ip, 'SUCCESS');
-        res.status(201).json({
-          message: 'User data encrypted with AWS KMS (AES-256-GCM) and stored.',
-          username,
-          capabilityCode,
-          storedCiphertextPreview: enc.secretCipher.slice(0, 36) + '...'
-        });
-      }
-    );
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(username, enc.emailCipher, enc.secretCipher, enc.iv, enc.authTag, enc.encryptedDataKey);
+
+    const capabilityCode = issueCapabilityCode(username);
+    logSecurityEvent('USER_ENCRYPTED_KMS', username, req.ip, 'SUCCESS');
+    res.status(201).json({
+      message: 'User data encrypted with AWS KMS (AES-256-GCM) and stored.',
+      username,
+      capabilityCode,
+      storedCiphertextPreview: enc.secretCipher.slice(0, 36) + '...'
+    });
   } catch (err) {
-    console.error('KMS Error:', err);
-    res.status(500).json({ error: 'AWS KMS encryption failed: ' + err.message });
+    console.error('Error:', err);
+    res.status(500).json({ error: err.message });
   }
 });
 
-// 2. Secure Query (Double-Layer Protected: SQLi Check + Capability Code + Parameterized SQL)
-app.post('/api/secure-query', (req, res) => {
+app.post('/api/secure-query', async (req, res) => {
   const { username, capabilityCode } = req.body;
   if (!username) return res.status(400).json({ error: 'Username is required.' });
 
-  // Layer 1: Detect SQL Injection
   if (detectSQLi(username)) {
     logSecurityEvent('SQLI_ATTEMPT', username, req.ip, 'BLOCKED_LAYER_1');
     return res.status(403).json({
@@ -212,7 +184,6 @@ app.post('/api/secure-query', (req, res) => {
     });
   }
 
-  // Layer 2: Verify Capability Code before allowing KMS decryption
   if (!capabilityCode || !verifyCapabilityCode(capabilityCode, username)) {
     logSecurityEvent('INVALID_CAPABILITY_CODE', username, req.ip, 'BLOCKED_LAYER_2');
     return res.status(401).json({
@@ -222,52 +193,42 @@ app.post('/api/secure-query', (req, res) => {
     });
   }
 
-  // Safe Parameterized Query
-  db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, row) => {
-    if (err || !row) {
-      return res.status(404).json({ error: 'User not found.' });
-    }
-    try {
-      const decrypted = await decryptWithKMS(row);
-      logSecurityEvent('AUTHORIZED_KMS_DECRYPT', username, req.ip, 'ALLOWED');
-      res.json({
-        status: 'AUTHORIZED',
-        username: row.username,
-        decryptedData: decrypted
-      });
-    } catch (kmsErr) {
-      res.status(500).json({ error: 'KMS Decryption failed: ' + kmsErr.message });
-    }
-  });
+  const row = db.prepare(`SELECT * FROM users WHERE username = ?`).get(username);
+  if (!row) return res.status(404).json({ error: 'User not found.' });
+
+  try {
+    const decrypted = await decryptWithKMS(row);
+    logSecurityEvent('AUTHORIZED_KMS_DECRYPT', username, req.ip, 'ALLOWED');
+    res.json({ status: 'AUTHORIZED', username: row.username, decryptedData: decrypted });
+  } catch (kmsErr) {
+    res.status(500).json({ error: 'KMS Decryption failed: ' + kmsErr.message });
+  }
 });
 
-// 3. Breach Simulator (Shows what happens if an attacker dumps raw SQL without Capability Code / KMS)
 app.post('/api/simulate-breach', (req, res) => {
   const { payload } = req.body;
   logSecurityEvent('BREACH_SIMULATION', payload || "' OR '1'='1", req.ip, 'DATA_PROTECTED_BY_AES256');
 
-  db.all(`SELECT id, username, secret_cipher, iv, encrypted_data_key FROM users LIMIT 10`, [], (err, rows) => {
-    if (err) return res.status(500).json({ error: 'DB error' });
-    res.json({
-      warning: 'Simulated Raw SQL Dump — Notice all sensitive data remains unreadable AES-256-GCM ciphertext locked by AWS KMS!',
-      leakedRows: rows.map((r) => ({
-        id: r.id,
-        username: r.username,
-        secret_cipher: r.secret_cipher,
-        encrypted_data_key: r.encrypted_data_key.slice(0, 32) + '...'
-      }))
-    });
+  const rows = db.prepare(
+    `SELECT id, username, secret_cipher, iv, encrypted_data_key FROM users LIMIT 10`
+  ).all();
+
+  res.json({
+    warning: 'Simulated Raw SQL Dump — Notice all sensitive data remains unreadable AES-256-GCM ciphertext locked by AWS KMS!',
+    leakedRows: rows.map((r) => ({
+      id: r.id,
+      username: r.username,
+      secret_cipher: r.secret_cipher,
+      encrypted_data_key: r.encrypted_data_key.slice(0, 32) + '...'
+    }))
   });
 });
 
-// 4. Live Security Audit Logs
 app.get('/api/logs', (req, res) => {
-  db.all(`SELECT * FROM security_logs ORDER BY id DESC LIMIT 20`, [], (err, rows) => {
-    if (err) return res.status(500).json({ error: 'Failed to load logs' });
-    res.json(rows);
-  });
+  const rows = db.prepare(`SELECT * FROM security_logs ORDER BY id DESC LIMIT 20`).all();
+  res.json(rows);
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`SQLi Leak Detection Server running on port ${PORT} (Host: ${os.hostname()})`);
 });
